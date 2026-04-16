@@ -1,0 +1,103 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  EDITOR
+  VIEWER
+}
+
+enum Platform {
+  FACEBOOK
+  INSTAGRAM
+  YOUTUBE
+  TIKTOK
+}
+
+enum PublishStatus {
+  SUCCESS
+  FAILED
+  PENDING
+}
+
+model User {
+  id           String         @id @default(cuid())
+  email        String         @unique
+  password     String
+  name         String
+  role         Role           @default(VIEWER)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+  socialAccounts SocialAccount[]
+  posts        Post[]
+  auditLogs    AuditLog[]
+}
+
+model SocialAccount {
+  id                String    @id @default(cuid())
+  platform          Platform
+  platformAccountId String
+  name              String
+  avatarUrl         String?
+  followerCount     Int?
+  // Encrypted tokens — never store plaintext
+  encryptedAccessToken  String
+  encryptedRefreshToken String?
+  tokenExpiresAt        DateTime?
+  refreshTokenExpiresAt DateTime?
+  connectedBy   User      @relation(fields: [connectedById], references: [id])
+  connectedById String
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  posts         PostResult[]
+
+  @@unique([platform, platformAccountId])
+  @@index([platform])
+}
+
+model Post {
+  id        String       @id @default(cuid())
+  caption   String?
+  mediaUrls String[]
+  mediaType String       // "image" | "video"
+  createdBy User         @relation(fields: [createdById], references: [id])
+  createdById String
+  createdAt DateTime     @default(now())
+  results   PostResult[]
+}
+
+model PostResult {
+  id              String        @id @default(cuid())
+  post            Post          @relation(fields: [postId], references: [id])
+  postId          String
+  socialAccount   SocialAccount @relation(fields: [socialAccountId], references: [id])
+  socialAccountId String
+  platform        Platform
+  status          PublishStatus @default(PENDING)
+  platformPostId  String?
+  errorMessage    String?
+  publishedAt     DateTime?
+  createdAt       DateTime      @default(now())
+
+  @@unique([postId, socialAccountId])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+  action    String   // "LOGIN" | "CONNECT_ACCOUNT" | "DISCONNECT_ACCOUNT" | "PUBLISH" | "RETRY_PUBLISH"
+  targetId  String?  // account id or post id
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+}

@@ -1,0 +1,19 @@
+import prisma from '../utils/db';
+
+type AuditAction =
+  | 'LOGIN'
+  | 'CONNECT_ACCOUNT'
+  | 'DISCONNECT_ACCOUNT'
+  | 'PUBLISH'
+  | 'RETRY_PUBLISH';
+
+export async function logAudit(
+  userId: string,
+  action: AuditAction,
+  targetId?: string,
+  metadata?: Record<string, unknown>
+) {
+  await prisma.auditLog.create({
+    data: { userId, action, targetId, metadata },
+  });
+}

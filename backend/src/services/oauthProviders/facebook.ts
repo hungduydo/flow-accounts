@@ -1,5 +1,6 @@
 import { Platform } from '@prisma/client';
 import { encrypt } from '../../utils/encryption';
+import { log } from '../../utils/logger';
 
 const FB_APP_ID = process.env.FACEBOOK_APP_ID!;
 const FB_APP_SECRET = process.env.FACEBOOK_APP_SECRET!;
@@ -7,10 +8,13 @@ const BACKEND_URL = `http://localhost:${process.env.PORT || 4000}`;
 const REDIRECT_URI = `${BACKEND_URL}/api/oauth/callback/facebook`;
 
 const FB_SCOPES = [
+  // 'email',
+  'public_profile',
+  'pages_show_list',
   'pages_read_engagement',
   'pages_manage_posts',
-  'instagram_basic',
-  'instagram_content_publish',
+  // 'instagram_business_basic',
+  // 'instagram_business_content_publish',
 ].join(',');
 
 export function getFacebookOAuthUrl(state: string): string {
@@ -21,10 +25,94 @@ export function getFacebookOAuthUrl(state: string): string {
     state,
     response_type: 'code',
   });
-  return `https://www.facebook.com/v18.0/dialog/oauth?${params}`;
+  return `https://www.facebook.com/v25.0/dialog/oauth?${params}`;
 }
 
-type OAuthResult = {
+export type FacebookPendingPage = {
+  id: string;
+  name: string;
+  category: string;
+  encryptedAccessToken: string;
+  tokenExpiresAt: string;
+  // Instagram Business linked to this page (if any)
+  instagram?: {
+    id: string;
+    name: string;
+    username: string;
+    followersCount: number | null;
+  };
+};
+
+/** Exchange code → fetch all pages + their tokens. Returns raw page list for user to pick from. */
+export async function getFacebookPages(code: string): Promise<FacebookPendingPage[]> {
+  log.debug('[FB] Exchanging code for short-lived token');
+
+  // Exchange code for short-lived token
+  const tokenUrl = new URL('https://graph.facebook.com/v25.0/oauth/access_token');
+  tokenUrl.searchParams.set('client_id', FB_APP_ID);
+  tokenUrl.searchParams.set('client_secret', FB_APP_SECRET);
+  tokenUrl.searchParams.set('redirect_uri', REDIRECT_URI);
+  tokenUrl.searchParams.set('code', code);
+
+  const tokenRes = await fetch(tokenUrl.toString());
+  const tokenRaw = await tokenRes.text();
+  log.debug('[FB] Token exchange response', { status: tokenRes.status, body: tokenRaw });
+  if (!tokenRes.ok) throw new Error(`Facebook token exchange failed (${tokenRes.status}): ${tokenRaw}`);
+  const tokenData = JSON.parse(tokenRaw) as { access_token: string };
+
+  // Exchange for long-lived user token (60 days)
+  log.debug('[FB] Exchanging for long-lived token');
+  const llUrl = new URL('https://graph.facebook.com/v25.0/oauth/access_token');
+  llUrl.searchParams.set('grant_type', 'fb_exchange_token');
+  llUrl.searchParams.set('client_id', FB_APP_ID);
+  llUrl.searchParams.set('client_secret', FB_APP_SECRET);
+  llUrl.searchParams.set('fb_exchange_token', tokenData.access_token);
+
+  const llRes = await fetch(llUrl.toString());
+  const llRaw = await llRes.text();
+  log.debug('[FB] Long-lived token response', { status: llRes.status, body: llRaw });
+  if (!llRes.ok) throw new Error(`Facebook long-lived token exchange failed (${llRes.status}): ${llRaw}`);
+  const llData = JSON.parse(llRaw) as { access_token: string; expires_in?: number };
+  const userToken = llData.access_token;
+  const expiresAt = new Date(Date.now() + (llData.expires_in ?? 60 * 24 * 3600) * 1000);
+
+  // Get all pages with their individual page access tokens + linked Instagram accounts
+  log.debug('[FB] Fetching pages list (me/accounts)');
+  const pagesRes = await fetch(
+    `https://graph.facebook.com/v25.0/me/accounts?fields=id,name,category,access_token,instagram_business_account{id,name,username,followers_count}&access_token=${userToken}`
+  );
+  const pagesRaw = await pagesRes.text();
+  log.debug('[FB] Pages response', { status: pagesRes.status, body: pagesRaw });
+  if (!pagesRes.ok) throw new Error(`Failed to fetch pages (${pagesRes.status}): ${pagesRaw}`);
+
+  type RawPage = {
+    id: string;
+    name: string;
+    category?: string;
+    access_token: string;
+    instagram_business_account?: { id: string; name: string; username?: string; followers_count?: number };
+  };
+  const pagesData = JSON.parse(pagesRaw) as { data: RawPage[] };
+  log.info(`[FB] Found ${pagesData.data.length} page(s)`);
+
+  return pagesData.data.map((page) => ({
+    id: page.id,
+    name: page.name,
+    category: page.category ?? 'Page',
+    encryptedAccessToken: encrypt(page.access_token),
+    tokenExpiresAt: expiresAt.toISOString(),
+    instagram: page.instagram_business_account
+      ? {
+          id: page.instagram_business_account.id,
+          name: page.instagram_business_account.name,
+          username: page.instagram_business_account.username ?? '',
+          followersCount: page.instagram_business_account.followers_count ?? null,
+        }
+      : undefined,
+  }));
+}
+
+export type ConfirmPageResult = {
   platform: Platform;
   platformAccountId: string;
   name: string;
@@ -36,69 +124,30 @@ type OAuthResult = {
   refreshTokenExpiresAt: Date | null;
 };
 
-export async function handleFacebookCallback(code: string, platformStr: string): Promise<OAuthResult> {
-  // Exchange code for access token
-  const tokenUrl = new URL('https://graph.facebook.com/v18.0/oauth/access_token');
-  tokenUrl.searchParams.set('client_id', FB_APP_ID);
-  tokenUrl.searchParams.set('client_secret', FB_APP_SECRET);
-  tokenUrl.searchParams.set('redirect_uri', REDIRECT_URI);
-  tokenUrl.searchParams.set('code', code);
-
-  const tokenRes = await fetch(tokenUrl.toString());
-  if (!tokenRes.ok) throw new Error(`Facebook token exchange failed: ${await tokenRes.text()}`);
-  const tokenData = await tokenRes.json() as { access_token: string; expires_in?: number };
-
-  // Exchange for long-lived token (60 days)
-  const llTokenUrl = new URL('https://graph.facebook.com/v18.0/oauth/access_token');
-  llTokenUrl.searchParams.set('grant_type', 'fb_exchange_token');
-  llTokenUrl.searchParams.set('client_id', FB_APP_ID);
-  llTokenUrl.searchParams.set('client_secret', FB_APP_SECRET);
-  llTokenUrl.searchParams.set('fb_exchange_token', tokenData.access_token);
-
-  const llRes = await fetch(llTokenUrl.toString());
-  if (!llRes.ok) throw new Error(`Facebook long-lived token exchange failed: ${await llRes.text()}`);
-  const llData = await llRes.json() as { access_token: string; expires_in?: number };
-
-  const accessToken = llData.access_token;
-  const expiresAt = llData.expires_in
-    ? new Date(Date.now() + llData.expires_in * 1000)
-    : new Date(Date.now() + 60 * 24 * 3600 * 1000);
-
-  // Get page or user info
-  const platform = platformStr === 'instagram' ? Platform.INSTAGRAM : Platform.FACEBOOK;
-
-  if (platform === Platform.FACEBOOK) {
-    const meRes = await fetch(`https://graph.facebook.com/v18.0/me/accounts?access_token=${accessToken}`);
-    const meData = await meRes.json() as { data: Array<{ id: string; name: string; access_token: string }> };
-    const page = meData.data[0]; // use first page; in full app, let user pick
-
+/** Convert a selected pending page into a saveable account record. */
+export function pendingPageToResult(page: FacebookPendingPage, platform: 'facebook' | 'instagram'): ConfirmPageResult {
+  if (platform === 'instagram' && page.instagram) {
     return {
-      platform,
-      platformAccountId: page.id,
-      name: page.name,
+      platform: Platform.INSTAGRAM,
+      platformAccountId: page.instagram.id,
+      name: page.instagram.name || `@${page.instagram.username}`,
       avatarUrl: null,
-      followerCount: null,
-      encryptedAccessToken: encrypt(page.access_token || accessToken),
+      followerCount: page.instagram.followersCount,
+      encryptedAccessToken: page.encryptedAccessToken, // page token is used for IG Graph API
       encryptedRefreshToken: null,
-      tokenExpiresAt: expiresAt,
-      refreshTokenExpiresAt: null,
-    };
-  } else {
-    // Instagram: get connected IG account via /me/accounts
-    const igRes = await fetch(`https://graph.facebook.com/v18.0/me?fields=instagram_business_account{id,name,followers_count}&access_token=${accessToken}`);
-    const igData = await igRes.json() as { instagram_business_account?: { id: string; name: string; followers_count?: number } };
-    const ig = igData.instagram_business_account;
-
-    return {
-      platform,
-      platformAccountId: ig?.id || 'unknown',
-      name: ig?.name || 'Instagram Account',
-      avatarUrl: null,
-      followerCount: ig?.followers_count ?? null,
-      encryptedAccessToken: encrypt(accessToken),
-      encryptedRefreshToken: null,
-      tokenExpiresAt: expiresAt,
+      tokenExpiresAt: new Date(page.tokenExpiresAt),
       refreshTokenExpiresAt: null,
     };
   }
+  return {
+    platform: Platform.FACEBOOK,
+    platformAccountId: page.id,
+    name: page.name,
+    avatarUrl: null,
+    followerCount: null,
+    encryptedAccessToken: page.encryptedAccessToken,
+    encryptedRefreshToken: null,
+    tokenExpiresAt: new Date(page.tokenExpiresAt),
+    refreshTokenExpiresAt: null,
+  };
 }

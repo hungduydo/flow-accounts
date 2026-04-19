@@ -14,6 +14,6 @@ export async function logAudit(
   metadata?: Record<string, unknown>
 ) {
   await prisma.auditLog.create({
-    data: { userId, action, targetId, metadata },
+    data: { userId, action, targetId, metadata: (metadata ?? undefined) as object | undefined },
   });
 }

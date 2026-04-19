@@ -1,6 +1,9 @@
 import { Router } from 'express';
+import { log } from '../utils/logger';
+import { v4 as uuidv4 } from 'uuid';
+import IORedis from 'ioredis';
 import { authenticate, requireRole } from '../middleware/auth';
-import { getFacebookOAuthUrl, handleFacebookCallback } from '../services/oauthProviders/facebook';
+import { getFacebookOAuthUrl, getFacebookPages, pendingPageToResult, type FacebookPendingPage } from '../services/oauthProviders/facebook';
 import { getYouTubeOAuthUrl, handleYouTubeCallback } from '../services/oauthProviders/youtube';
 import { getMockOAuthUrl, handleMockCallback } from '../services/oauthProviders/mock';
 import prisma from '../utils/db';
@@ -8,9 +11,15 @@ import { logAudit } from '../services/auditLog';
 
 const router = Router();
 const OAUTH_MODE = process.env.OAUTH_MODE || 'mock';
+const PENDING_TTL = 300; // 5 minutes
 
-// GET /api/oauth/connect/:platform — returns redirect URL
-// Admin only — only admins can connect new accounts
+let redis: IORedis | null = null;
+function getRedis() {
+  if (!redis) redis = new IORedis(process.env.REDIS_URL || 'redis://localhost:6379', { maxRetriesPerRequest: null });
+  return redis;
+}
+
+// GET /api/oauth/connect/:platform — returns redirect URL (admin only)
 router.get('/connect/:platform', authenticate, requireRole('ADMIN'), (req, res) => {
   const { platform } = req.params;
   const state = Buffer.from(JSON.stringify({ userId: req.user!.id, platform })).toString('base64url');
@@ -33,67 +42,130 @@ router.get('/connect/:platform', authenticate, requireRole('ADMIN'), (req, res) 
 router.get('/callback/:platform', async (req, res) => {
   const { platform } = req.params;
   const { code, state, error } = req.query as Record<string, string>;
+  const FRONTEND = process.env.FRONTEND_URL || 'http://localhost:5173';
 
   if (error) {
-    return res.redirect(`${process.env.FRONTEND_URL}/accounts?error=${encodeURIComponent(error)}`);
+    log.warn(`[OAuth] Provider returned error for platform=${platform}`, { error });
+    return res.redirect(`${FRONTEND}/accounts?error=${encodeURIComponent(error)}`);
+  }
+
+  log.debug(`[OAuth] Callback received`, { platform, hasCode: !!code, hasState: !!state });
+
+  let stateData: { userId: string; platform: string };
+  try {
+    stateData = JSON.parse(Buffer.from(state, 'base64url').toString());
+    log.debug('[OAuth] Decoded state', stateData);
+  } catch {
+    log.error('[OAuth] Failed to decode state param', { state });
+    return res.redirect(`${FRONTEND}/accounts?error=invalid_state`);
   }
 
   try {
-    let stateData: { userId: string; platform: string };
-    try {
-      stateData = JSON.parse(Buffer.from(state, 'base64url').toString());
-    } catch {
-      return res.redirect(`${process.env.FRONTEND_URL}/accounts?error=invalid_state`);
+    // Facebook / Instagram — show page picker
+    if (OAUTH_MODE !== 'mock' && (platform === 'facebook' || platform === 'instagram')) {
+      log.info(`[OAuth] Starting Facebook page fetch for user=${stateData.userId}`);
+      const pages = await getFacebookPages(code);
+
+      if (pages.length === 0) {
+        log.warn('[OAuth] No Facebook pages found for user');
+        return res.redirect(`${FRONTEND}/accounts?error=no_pages_found`);
+      }
+
+      log.info(`[OAuth] Got ${pages.length} pages, storing pending key`);
+
+      // Store pending pages in Redis for 5 minutes
+      const pendingKey = uuidv4();
+      await getRedis().set(
+        `fb_pending:${pendingKey}`,
+        JSON.stringify({ pages, userId: stateData.userId }),
+        'EX',
+        PENDING_TTL
+      );
+
+      return res.redirect(`${FRONTEND}/accounts?fb_pending=${pendingKey}`);
     }
 
+    // YouTube + mock flow — save directly
     let result;
     if (OAUTH_MODE === 'mock') {
+      log.debug('[OAuth] Using mock provider');
       result = await handleMockCallback(code, stateData.platform);
-    } else if (platform === 'facebook' || platform === 'instagram') {
-      result = await handleFacebookCallback(code, stateData.platform);
-    } else if (platform === 'youtube') {
-      result = await handleYouTubeCallback(code);
     } else {
-      return res.redirect(`${process.env.FRONTEND_URL}/accounts?error=unsupported_platform`);
+      log.info('[OAuth] Starting YouTube callback');
+      result = await handleYouTubeCallback(code);
     }
 
-    // Upsert social account
-    await prisma.socialAccount.upsert({
-      where: { platform_platformAccountId: { platform: result.platform, platformAccountId: result.platformAccountId } },
-      create: {
-        platform: result.platform,
-        platformAccountId: result.platformAccountId,
-        name: result.name,
-        avatarUrl: result.avatarUrl,
-        followerCount: result.followerCount,
-        encryptedAccessToken: result.encryptedAccessToken,
-        encryptedRefreshToken: result.encryptedRefreshToken,
-        tokenExpiresAt: result.tokenExpiresAt,
-        refreshTokenExpiresAt: result.refreshTokenExpiresAt,
-        connectedById: stateData.userId,
-      },
-      update: {
-        name: result.name,
-        avatarUrl: result.avatarUrl,
-        followerCount: result.followerCount,
-        encryptedAccessToken: result.encryptedAccessToken,
-        encryptedRefreshToken: result.encryptedRefreshToken ?? undefined,
-        tokenExpiresAt: result.tokenExpiresAt,
-        refreshTokenExpiresAt: result.refreshTokenExpiresAt,
-        connectedById: stateData.userId,
-      },
-    });
-
+    log.info(`[OAuth] Saving account: ${result.name} (${result.platform})`);
+    await upsertAccount(result, stateData.userId);
     await logAudit(stateData.userId, 'CONNECT_ACCOUNT', result.platformAccountId, { platform: result.platform, name: result.name });
 
-    return res.redirect(`${process.env.FRONTEND_URL}/accounts?connected=${result.platform}`);
+    return res.redirect(`${FRONTEND}/accounts?connected=${result.platform}`);
   } catch (err) {
-    console.error('OAuth callback error:', err);
-    return res.redirect(`${process.env.FRONTEND_URL}/accounts?error=oauth_failed`);
+    log.error('[OAuth] Callback failed', err);
+    return res.redirect(`${FRONTEND}/accounts?error=oauth_failed`);
   }
 });
 
-// DELETE /api/oauth/disconnect/:accountId
+// GET /api/oauth/facebook/pending/:key — returns pending page list for picker UI
+router.get('/facebook/pending/:key', authenticate, async (req, res) => {
+  const raw = await getRedis().get(`fb_pending:${req.params.key}`);
+  if (!raw) return res.status(404).json({ error: 'Pending session expired or not found' });
+
+  const { pages } = JSON.parse(raw) as { pages: FacebookPendingPage[]; userId: string };
+
+  // Strip encrypted tokens before sending to client
+  const safe = pages.map(({ encryptedAccessToken: _t, tokenExpiresAt: _e, ...rest }) => rest);
+  return res.json({ pages: safe });
+});
+
+// POST /api/oauth/facebook/confirm — save selected pages
+router.post('/facebook/confirm', authenticate, requireRole('ADMIN'), async (req, res) => {
+  const { key, selections } = req.body as {
+    key: string;
+    selections: Array<{ pageId: string; platform: 'facebook' | 'instagram' }>;
+  };
+
+  if (!key || !Array.isArray(selections) || selections.length === 0) {
+    return res.status(400).json({ error: 'key and selections are required' });
+  }
+
+  const raw = await getRedis().get(`fb_pending:${key}`);
+  if (!raw) return res.status(404).json({ error: 'Pending session expired. Please reconnect.' });
+
+  const { pages, userId } = JSON.parse(raw) as { pages: FacebookPendingPage[]; userId: string };
+
+  // Verify the pending session belongs to the authenticated user
+  if (userId !== req.user!.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const connected: string[] = [];
+
+  log.info(`[OAuth] Confirming ${selections.length} selection(s) for user=${req.user!.id}`);
+
+  for (const { pageId, platform } of selections) {
+    const page = pages.find((p) => p.id === pageId);
+    if (!page) {
+      log.warn(`[OAuth] Page ${pageId} not found in pending list`);
+      continue;
+    }
+
+    const result = pendingPageToResult(page, platform);
+    log.debug(`[OAuth] Saving ${platform} account: ${result.name}`);
+    await upsertAccount(result, userId);
+    await logAudit(userId, 'CONNECT_ACCOUNT', result.platformAccountId, { platform: result.platform, name: result.name });
+    connected.push(result.name);
+  }
+
+  log.info(`[OAuth] Connected: ${connected.join(', ')}`);
+
+  // Clear the pending key
+  await getRedis().del(`fb_pending:${key}`);
+
+  return res.json({ connected });
+});
+
+// DELETE /api/oauth/disconnect/:accountId (admin only)
 router.delete('/disconnect/:accountId', authenticate, requireRole('ADMIN'), async (req, res) => {
   const account = await prisma.socialAccount.findUnique({ where: { id: req.params.accountId } });
   if (!account) return res.status(404).json({ error: 'Account not found' });
@@ -103,5 +175,38 @@ router.delete('/disconnect/:accountId', authenticate, requireRole('ADMIN'), asyn
 
   return res.json({ success: true });
 });
+
+// ─── helpers ─────────────────────────────────────────────────────────────────
+
+async function upsertAccount(
+  result: Awaited<ReturnType<typeof pendingPageToResult>>,
+  connectedById: string
+) {
+  await prisma.socialAccount.upsert({
+    where: { platform_platformAccountId: { platform: result.platform, platformAccountId: result.platformAccountId } },
+    create: {
+      platform: result.platform,
+      platformAccountId: result.platformAccountId,
+      name: result.name,
+      avatarUrl: result.avatarUrl,
+      followerCount: result.followerCount,
+      encryptedAccessToken: result.encryptedAccessToken,
+      encryptedRefreshToken: result.encryptedRefreshToken,
+      tokenExpiresAt: result.tokenExpiresAt,
+      refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+      connectedById,
+    },
+    update: {
+      name: result.name,
+      avatarUrl: result.avatarUrl,
+      followerCount: result.followerCount,
+      encryptedAccessToken: result.encryptedAccessToken,
+      encryptedRefreshToken: result.encryptedRefreshToken ?? undefined,
+      tokenExpiresAt: result.tokenExpiresAt,
+      refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+      connectedById,
+    },
+  });
+}
 
 export default router;

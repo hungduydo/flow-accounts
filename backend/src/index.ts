@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -10,6 +10,7 @@ import accountRoutes from './routes/accounts';
 import publishRoutes from './routes/publish';
 import auditRoutes from './routes/audit';
 import { startTokenRefreshJob } from './jobs/tokenRefresh';
+import { log } from './utils/logger';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -22,6 +23,12 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+// Request logger
+app.use((req: Request, _res: Response, next: NextFunction) => {
+  log.debug(`→ ${req.method} ${req.path}`, req.method !== 'GET' ? req.body : undefined);
+  next();
+});
 
 // Rate limiting
 app.use('/api/auth', rateLimit({
@@ -41,8 +48,14 @@ app.get('/health', (_req, res) => {
   res.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
+// Global error handler
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  log.error('Unhandled error', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
 app.listen(PORT, () => {
-  console.log(`Flow Accounts API running on port ${PORT}`);
+  log.info(`Flow Accounts API running on port ${PORT} [DEBUG=${process.env.DEBUG ?? 'false'}]`);
   startTokenRefreshJob();
 });
 

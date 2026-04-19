@@ -70,6 +70,8 @@ All API calls live in hooks, never inline in components:
 
 ### Styling
 
+> **Tailwind version**: This project uses **Tailwind v3**. Do not use Tailwind v4 utilities (`outline-ring/50`, `@import "tailwindcss"`, `@import "shadcn/tailwind.css"`, etc.). CSS variable opacity modifiers like `bg-primary/50` work only for colors defined via `var()` — not oklch values. Use `color-mix()` for opacity on oklch values instead.
+
 - Dark theme only. Base color: `zinc-950`. Accent: primary (oklch-based).
 - Use `cn()` from `@/lib/utils` for conditional class merging.
 - Color tokens: `bg-background`, `text-foreground`, `text-muted-foreground`, `border-border` — never hardcode `zinc-*` in components.

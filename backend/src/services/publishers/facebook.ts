@@ -11,7 +11,7 @@ export async function publishToFacebook(
 
   if (mediaType === 'video' && mediaUrls.length > 0) {
     // Upload video to Facebook
-    const uploadRes = await fetch(`https://graph-video.facebook.com/v18.0/${pageId}/videos`, {
+    const uploadRes = await fetch(`https://graph-video.facebook.com/v25.0/${pageId}/videos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -27,7 +27,7 @@ export async function publishToFacebook(
 
   if (mediaUrls.length === 1) {
     // Single image post
-    const photoRes = await fetch(`https://graph.facebook.com/v18.0/${pageId}/photos`, {
+    const photoRes = await fetch(`https://graph.facebook.com/v25.0/${pageId}/photos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -42,7 +42,7 @@ export async function publishToFacebook(
   }
 
   // Text-only post
-  const postRes = await fetch(`https://graph.facebook.com/v18.0/${pageId}/feed`, {
+  const postRes = await fetch(`https://graph.facebook.com/v25.0/${pageId}/feed`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message: caption, access_token: accessToken }),

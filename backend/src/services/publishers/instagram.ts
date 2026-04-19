@@ -11,7 +11,7 @@ export async function publishToInstagram(
 
   if (mediaType === 'video' && mediaUrls.length > 0) {
     // Step 1: create media container (Reel)
-    const containerRes = await fetch(`https://graph.facebook.com/v18.0/${igAccountId}/media`, {
+    const containerRes = await fetch(`https://graph.facebook.com/v25.0/${igAccountId}/media`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -28,7 +28,7 @@ export async function publishToInstagram(
     await new Promise((r) => setTimeout(r, 5000));
 
     // Step 3: publish
-    const publishRes = await fetch(`https://graph.facebook.com/v18.0/${igAccountId}/media_publish`, {
+    const publishRes = await fetch(`https://graph.facebook.com/v25.0/${igAccountId}/media_publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ creation_id: container.id, access_token: accessToken }),
@@ -40,7 +40,7 @@ export async function publishToInstagram(
 
   // Image post
   const imageUrl = mediaUrls[0];
-  const containerRes = await fetch(`https://graph.facebook.com/v18.0/${igAccountId}/media`, {
+  const containerRes = await fetch(`https://graph.facebook.com/v25.0/${igAccountId}/media`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -52,7 +52,7 @@ export async function publishToInstagram(
   if (!containerRes.ok) throw new Error(`Instagram image container failed: ${await containerRes.text()}`);
   const container = await containerRes.json() as { id: string };
 
-  const publishRes = await fetch(`https://graph.facebook.com/v18.0/${igAccountId}/media_publish`, {
+  const publishRes = await fetch(`https://graph.facebook.com/v25.0/${igAccountId}/media_publish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ creation_id: container.id, access_token: accessToken }),

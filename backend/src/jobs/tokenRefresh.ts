@@ -3,9 +3,11 @@ import IORedis from 'ioredis';
 import prisma from '../utils/db';
 import { decrypt, encrypt } from '../utils/encryption';
 import { google } from 'googleapis';
+import { log } from '../utils/logger';
 
 const REFRESH_QUEUE = 'token-refresh';
-const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 let connection: IORedis | null = null;
 
@@ -32,21 +34,34 @@ export function startTokenRefreshJob() {
     await refreshExpiringTokens();
   }, { connection: redis });
 
-  worker.on('failed', (job, err) => {
-    console.error(`Token refresh job failed:`, err);
+  worker.on('failed', (_job, err) => {
+    log.error('Token refresh job failed', err);
   });
 
-  console.log('Token refresh job started (every 30 minutes)');
+  log.info('Token refresh job started (every 30 minutes)');
 }
 
 async function refreshExpiringTokens() {
-  const soon = new Date(Date.now() + FIVE_MINUTES_MS);
+  const soon = new Date(Date.now() + TWO_HOURS_MS);
+  const fbSoon = new Date(Date.now() + SEVEN_DAYS_MS);
 
-  // Find accounts whose access token expires within 5 minutes
+  // Find accounts that need refresh, segmented by platform rules
   const expiring = await prisma.socialAccount.findMany({
     where: {
-      tokenExpiresAt: { lte: soon },
-      encryptedRefreshToken: { not: null },
+      deletedAt: null,
+      OR: [
+        // YouTube: use refresh token to get new access token
+        {
+          platform: 'YOUTUBE',
+          tokenExpiresAt: { lte: soon },
+          encryptedRefreshToken: { not: null },
+        },
+        // Facebook / Instagram: long-lived tokens can be re-exchanged using the existing token
+        {
+          platform: { in: ['FACEBOOK', 'INSTAGRAM'] },
+          tokenExpiresAt: { lte: fbSoon },
+        },
+      ],
     },
   });
 
@@ -54,12 +69,11 @@ async function refreshExpiringTokens() {
     try {
       if (account.platform === 'YOUTUBE') {
         await refreshYouTubeToken(account.id, account.encryptedRefreshToken!);
+      } else if (account.platform === 'FACEBOOK' || account.platform === 'INSTAGRAM') {
+        await refreshFacebookToken(account.id, account.encryptedAccessToken);
       }
-      // Facebook long-lived tokens don't use refresh tokens the same way
-      // They need to be re-exchanged using the existing long-lived token
-      // This is handled by the FB SDK or manual re-auth flow
     } catch (err) {
-      console.error(`Failed to refresh token for account ${account.id}:`, err);
+      log.error(`Failed to refresh token for account ${account.id}`, err);
       // Mark token as expired so UI shows "needs reconnect"
       await prisma.socialAccount.update({
         where: { id: account.id },
@@ -89,4 +103,42 @@ async function refreshYouTubeToken(accountId: string, encryptedRefreshToken: str
         : new Date(Date.now() + 3600 * 1000),
     },
   });
+
+  log.info(`[tokenRefresh] Refreshed YouTube token for account ${accountId}`);
+}
+
+async function refreshFacebookToken(accountId: string, encryptedAccessToken: string) {
+  const currentToken = decrypt(encryptedAccessToken);
+
+  const appId = process.env.FACEBOOK_APP_ID;
+  const appSecret = process.env.FACEBOOK_APP_SECRET;
+
+  if (!appId || !appSecret) {
+    throw new Error('FACEBOOK_APP_ID and FACEBOOK_APP_SECRET must be set');
+  }
+
+  const url = new URL('https://graph.facebook.com/v25.0/oauth/access_token');
+  url.searchParams.set('grant_type', 'fb_exchange_token');
+  url.searchParams.set('client_id', appId);
+  url.searchParams.set('client_secret', appSecret);
+  url.searchParams.set('fb_exchange_token', currentToken);
+
+  const res = await fetch(url.toString());
+  const raw = await res.text();
+
+  if (!res.ok) {
+    throw new Error(`Facebook token exchange failed (${res.status}): ${raw}`);
+  }
+
+  const data = JSON.parse(raw) as { access_token: string; expires_in?: number };
+
+  await prisma.socialAccount.update({
+    where: { id: accountId },
+    data: {
+      encryptedAccessToken: encrypt(data.access_token),
+      tokenExpiresAt: new Date(Date.now() + (data.expires_in ?? 60 * 24 * 3600) * 1000),
+    },
+  });
+
+  log.info(`[tokenRefresh] Refreshed Facebook/Instagram token for account ${accountId}`);
 }

@@ -170,7 +170,7 @@ router.delete('/disconnect/:accountId', authenticate, requireRole('ADMIN'), asyn
   const account = await prisma.socialAccount.findUnique({ where: { id: req.params.accountId } });
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
-  await prisma.socialAccount.delete({ where: { id: req.params.accountId } });
+  await prisma.socialAccount.update({ where: { id: req.params.accountId }, data: { deletedAt: new Date() } });
   await logAudit(req.user!.id, 'DISCONNECT_ACCOUNT', req.params.accountId, { platform: account.platform });
 
   return res.json({ success: true });

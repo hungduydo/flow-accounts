@@ -5,7 +5,10 @@ type AuditAction =
   | 'CONNECT_ACCOUNT'
   | 'DISCONNECT_ACCOUNT'
   | 'PUBLISH'
-  | 'RETRY_PUBLISH';
+  | 'RETRY_PUBLISH'
+  | 'INVITE_USER'
+  | 'REMOVE_USER'
+  | 'CHANGE_ROLE';
 
 export async function logAudit(
   userId: string,

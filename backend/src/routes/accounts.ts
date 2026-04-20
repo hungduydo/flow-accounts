@@ -7,6 +7,7 @@ const router = Router();
 // GET /api/accounts — all users can view
 router.get('/', authenticate, async (_req, res) => {
   const accounts = await prisma.socialAccount.findMany({
+    where: { deletedAt: null },
     orderBy: [{ platform: 'asc' }, { name: 'asc' }],
     select: {
       id: true,
@@ -29,7 +30,7 @@ router.get('/', authenticate, async (_req, res) => {
       ? 'connected'
       : a.tokenExpiresAt < now
       ? 'token_expired'
-      : a.tokenExpiresAt < new Date(now.getTime() + 24 * 3600 * 1000)
+      : a.tokenExpiresAt < new Date(now.getTime() + 3 * 24 * 3600 * 1000)
       ? 'expiring_soon'
       : 'connected',
   }));

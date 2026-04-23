@@ -51,10 +51,10 @@ app.use((req: Request, _res: Response, next: NextFunction) => {
   next();
 });
 
-// Rate limiting — auth endpoints
+// Rate limiting — auth endpoints (increased for dev)
 app.use('/api/auth', rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: 100,  // Increased from 20 for development
   message: { error: 'Too many requests, please try again later' },
 }));
 

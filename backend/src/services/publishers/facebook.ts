@@ -1,5 +1,11 @@
 import { decrypt } from '../../utils/encryption';
 
+async function fetchImageAsBlob(url: string): Promise<Blob> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch image from ${url}: ${res.statusText}`);
+  return res.blob();
+}
+
 export async function publishToFacebook(
   encryptedToken: string,
   pageId: string,
@@ -26,15 +32,16 @@ export async function publishToFacebook(
   }
 
   if (mediaUrls.length === 1) {
-    // Single image post
+    // Single image post — download and send as FormData
+    const imageBlob = await fetchImageAsBlob(mediaUrls[0]);
+    const form = new FormData();
+    form.append('source', imageBlob, 'image.png');
+    form.append('caption', caption);
+    form.append('access_token', accessToken);
+
     const photoRes = await fetch(`https://graph.facebook.com/v25.0/${pageId}/photos`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url: mediaUrls[0],
-        caption,
-        access_token: accessToken,
-      }),
+      body: form,
     });
     if (!photoRes.ok) throw new Error(`Facebook photo post failed: ${await photoRes.text()}`);
     const data = await photoRes.json() as { post_id?: string; id: string };

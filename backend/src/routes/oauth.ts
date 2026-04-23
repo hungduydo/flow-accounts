@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import IORedis from 'ioredis';
 import { authenticate, requireRole } from '../middleware/auth';
 import { getFacebookOAuthUrl, getFacebookPages, pendingPageToResult, type FacebookPendingPage } from '../services/oauthProviders/facebook';
+import { getInstagramOAuthUrl, handleInstagramCallback } from '../services/oauthProviders/instagram';
 import { getYouTubeOAuthUrl, handleYouTubeCallback } from '../services/oauthProviders/youtube';
 import { getMockOAuthUrl, handleMockCallback } from '../services/oauthProviders/mock';
 import prisma from '../utils/db';
@@ -27,8 +28,10 @@ router.get('/connect/:platform', authenticate, requireRole('ADMIN'), (req, res) 
   let url: string;
   if (OAUTH_MODE === 'mock') {
     url = getMockOAuthUrl(platform, state);
-  } else if (platform === 'facebook' || platform === 'instagram') {
+  } else if (platform === 'facebook') {
     url = getFacebookOAuthUrl(state);
+  } else if (platform === 'instagram') {
+    url = getInstagramOAuthUrl(state);
   } else if (platform === 'youtube') {
     url = getYouTubeOAuthUrl(state);
   } else {
@@ -61,8 +64,8 @@ router.get('/callback/:platform', async (req, res) => {
   }
 
   try {
-    // Facebook / Instagram — show page picker
-    if (OAUTH_MODE !== 'mock' && (platform === 'facebook' || platform === 'instagram')) {
+    // Facebook — show page picker
+    if (OAUTH_MODE !== 'mock' && platform === 'facebook') {
       log.info(`[OAuth] Starting Facebook page fetch for user=${stateData.userId}`);
       const pages = await getFacebookPages(code);
 
@@ -85,11 +88,14 @@ router.get('/callback/:platform', async (req, res) => {
       return res.redirect(`${FRONTEND}/accounts?fb_pending=${pendingKey}`);
     }
 
-    // YouTube + mock flow — save directly
+    // Instagram / YouTube + mock flow — save directly
     let result;
     if (OAUTH_MODE === 'mock') {
       log.debug('[OAuth] Using mock provider');
       result = await handleMockCallback(code, stateData.platform);
+    } else if (platform === 'instagram') {
+      log.info('[OAuth] Starting Instagram direct callback');
+      result = await handleInstagramCallback(code);
     } else {
       log.info('[OAuth] Starting YouTube callback');
       result = await handleYouTubeCallback(code);
@@ -182,31 +188,47 @@ async function upsertAccount(
   result: Awaited<ReturnType<typeof pendingPageToResult>>,
   connectedById: string
 ) {
-  await prisma.socialAccount.upsert({
-    where: { platform_platformAccountId: { platform: result.platform, platformAccountId: result.platformAccountId } },
-    create: {
-      platform: result.platform,
-      platformAccountId: result.platformAccountId,
-      name: result.name,
-      avatarUrl: result.avatarUrl,
-      followerCount: result.followerCount,
-      encryptedAccessToken: result.encryptedAccessToken,
-      encryptedRefreshToken: result.encryptedRefreshToken,
-      tokenExpiresAt: result.tokenExpiresAt,
-      refreshTokenExpiresAt: result.refreshTokenExpiresAt,
-      connectedById,
-    },
-    update: {
-      name: result.name,
-      avatarUrl: result.avatarUrl,
-      followerCount: result.followerCount,
-      encryptedAccessToken: result.encryptedAccessToken,
-      encryptedRefreshToken: result.encryptedRefreshToken ?? undefined,
-      tokenExpiresAt: result.tokenExpiresAt,
-      refreshTokenExpiresAt: result.refreshTokenExpiresAt,
-      connectedById,
-    },
+  log.debug('[OAuth] Upserting account', {
+    platform: result.platform,
+    platformAccountId: result.platformAccountId,
+    name: result.name,
+    hasToken: !!result.encryptedAccessToken,
+    connectedById,
   });
+
+  try {
+    const saved = await prisma.socialAccount.upsert({
+      where: { platform_platformAccountId: { platform: result.platform, platformAccountId: result.platformAccountId } },
+      create: {
+        platform: result.platform,
+        platformAccountId: result.platformAccountId,
+        name: result.name,
+        avatarUrl: result.avatarUrl,
+        followerCount: result.followerCount,
+        encryptedAccessToken: result.encryptedAccessToken,
+        encryptedRefreshToken: result.encryptedRefreshToken,
+        tokenExpiresAt: result.tokenExpiresAt,
+        refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+        connectedById,
+        deletedAt: null,  // Ensure it's not deleted
+      },
+      update: {
+        name: result.name,
+        avatarUrl: result.avatarUrl,
+        followerCount: result.followerCount,
+        encryptedAccessToken: result.encryptedAccessToken,
+        encryptedRefreshToken: result.encryptedRefreshToken ?? undefined,
+        tokenExpiresAt: result.tokenExpiresAt,
+        refreshTokenExpiresAt: result.refreshTokenExpiresAt,
+        connectedById,
+        deletedAt: null,  // Clear deleted flag when reconnecting
+      },
+    });
+    log.info('[OAuth] Account saved successfully', { id: saved.id, platform: saved.platform });
+  } catch (err) {
+    log.error('[OAuth] Failed to save account', err);
+    throw err;
+  }
 }
 
 export default router;

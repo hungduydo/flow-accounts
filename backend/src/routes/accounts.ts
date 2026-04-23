@@ -1,11 +1,17 @@
 import { Router } from 'express';
 import prisma from '../utils/db';
 import { authenticate } from '../middleware/auth';
+import { log } from '../utils/logger';
 
 const router = Router();
 
 // GET /api/accounts — all users can view
 router.get('/', authenticate, async (_req, res) => {
+  // Debug: check total accounts in DB
+  const totalCount = await prisma.socialAccount.count();
+  const notDeletedCount = await prisma.socialAccount.count({ where: { deletedAt: null } });
+  log.debug('[Accounts] Database query', { totalCount, notDeletedCount });
+
   const accounts = await prisma.socialAccount.findMany({
     where: { deletedAt: null },
     orderBy: [{ platform: 'asc' }, { name: 'asc' }],
@@ -21,6 +27,8 @@ router.get('/', authenticate, async (_req, res) => {
       connectedBy: { select: { id: true, name: true, email: true } },
     },
   });
+
+  log.debug('[Accounts] Returned accounts', { count: accounts.length, names: accounts.map(a => a.name) });
 
   // Add connection status to each account
   const now = new Date();

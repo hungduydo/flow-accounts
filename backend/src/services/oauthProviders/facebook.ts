@@ -5,16 +5,16 @@ import { log } from '../../utils/logger';
 const FB_APP_ID = process.env.FACEBOOK_APP_ID!;
 const FB_APP_SECRET = process.env.FACEBOOK_APP_SECRET!;
 const BACKEND_URL = `http://localhost:${process.env.PORT || 4000}`;
+// Note: Both Facebook and Instagram use this same redirect URI (both use Facebook's OAuth)
 const REDIRECT_URI = `${BACKEND_URL}/api/oauth/callback/facebook`;
 
 const FB_SCOPES = [
-  // 'email',
   'public_profile',
   'pages_show_list',
   'pages_read_engagement',
   'pages_manage_posts',
-  // 'instagram_business_basic',
-  // 'instagram_business_content_publish',
+  'instagram_basic',
+  'instagram_content_publish',
 ].join(',');
 
 export function getFacebookOAuthUrl(state: string): string {
@@ -24,6 +24,7 @@ export function getFacebookOAuthUrl(state: string): string {
     scope: FB_SCOPES,
     state,
     response_type: 'code',
+    auth_type: 'rerequest',
   });
   return `https://www.facebook.com/v25.0/dialog/oauth?${params}`;
 }
@@ -34,6 +35,7 @@ export type FacebookPendingPage = {
   category: string;
   encryptedAccessToken: string;
   tokenExpiresAt: string;
+  pictureUrl: string | null;
   // Instagram Business linked to this page (if any)
   instagram?: {
     id: string;
@@ -76,10 +78,10 @@ export async function getFacebookPages(code: string): Promise<FacebookPendingPag
   const userToken = llData.access_token;
   const expiresAt = new Date(Date.now() + (llData.expires_in ?? 60 * 24 * 3600) * 1000);
 
-  // Get all pages with their individual page access tokens + linked Instagram accounts
+  // Get all pages with their individual page access tokens + linked Instagram accounts + picture
   log.debug('[FB] Fetching pages list (me/accounts)');
   const pagesRes = await fetch(
-    `https://graph.facebook.com/v25.0/me/accounts?fields=id,name,category,access_token,instagram_business_account{id,name,username,followers_count}&access_token=${userToken}`
+    `https://graph.facebook.com/v25.0/me/accounts?fields=id,name,category,access_token,picture{url},instagram_business_account{id,name,username,followers_count}&access_token=${userToken}`
   );
   const pagesRaw = await pagesRes.text();
   log.debug('[FB] Pages response', { status: pagesRes.status, body: pagesRaw });
@@ -90,10 +92,18 @@ export async function getFacebookPages(code: string): Promise<FacebookPendingPag
     name: string;
     category?: string;
     access_token: string;
+    picture?: { data?: { url?: string } };
     instagram_business_account?: { id: string; name: string; username?: string; followers_count?: number };
   };
   const pagesData = JSON.parse(pagesRaw) as { data: RawPage[] };
   log.info(`[FB] Found ${pagesData.data.length} page(s)`);
+
+  // Log each page's Instagram status
+  pagesData.data.forEach((page, idx) => {
+    const hasIG = !!page.instagram_business_account;
+    const hasPic = !!page.picture?.data?.url;
+    log.info(`[FB] Page ${idx + 1}: ${page.name} (${page.id}) - Instagram: ${hasIG ? '✓ ' + page.instagram_business_account?.username : '✗ None'} - Picture: ${hasPic ? '✓' : '✗'}`);
+  });
 
   return pagesData.data.map((page) => ({
     id: page.id,
@@ -109,6 +119,7 @@ export async function getFacebookPages(code: string): Promise<FacebookPendingPag
           followersCount: page.instagram_business_account.followers_count ?? null,
         }
       : undefined,
+    pictureUrl: page.picture?.data?.url ?? null,
   }));
 }
 
@@ -131,7 +142,7 @@ export function pendingPageToResult(page: FacebookPendingPage, platform: 'facebo
       platform: Platform.INSTAGRAM,
       platformAccountId: page.instagram.id,
       name: page.instagram.name || `@${page.instagram.username}`,
-      avatarUrl: null,
+      avatarUrl: page.pictureUrl,
       followerCount: page.instagram.followersCount,
       encryptedAccessToken: page.encryptedAccessToken, // page token is used for IG Graph API
       encryptedRefreshToken: null,
@@ -143,7 +154,7 @@ export function pendingPageToResult(page: FacebookPendingPage, platform: 'facebo
     platform: Platform.FACEBOOK,
     platformAccountId: page.id,
     name: page.name,
-    avatarUrl: null,
+    avatarUrl: page.pictureUrl,
     followerCount: null,
     encryptedAccessToken: page.encryptedAccessToken,
     encryptedRefreshToken: null,
